@@ -377,11 +377,10 @@ $("pp").innerHTML = ICON.play;
 
 const OC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
 const oc = new OC(1, 1, 24000);   // sirf decode ke liye, speaker ko nahi chhuta
-const els = [new Audio(), new Audio()];   // double buffer: agla tukda pehle se ready rehta hai
-let audio = els[0], preIdx = -1;
-let chunks = [], texts = [], cur = 0, generating = false, waiting = false, runId = 0, scrubbing = false, speed = 1;
-
-function other() { return audio === els[0] ? els[1] : els[0]; }
+const AC = window.AudioContext || window.webkitAudioContext;   // asli bajane wala: decode kiya hua PCM, <audio> element nahi
+let ctx = null, master = null;
+let chunks = [], texts = [], cur = -1, generating = false, waiting = false, runId = 0, scrubbing = false, speed = 1;
+let playing = false, pausedAt = 0, anchorT = 0, anchorP = 0, schedEnd = 0, schedIdx = 0, token = 0, sources = [];
 function setStatus(m, e) { $("status").textContent = m; $("status").className = e ? "err" : ""; }
 function fmt(s) { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); }
 function progress(p) { document.querySelector("#prog i").style.width = (p * 100) + "%"; }
@@ -457,9 +456,10 @@ async function processChunk(blob) {
   const buf = await oc.decodeAudioData(await blob.arrayBuffer());
   const ch = buf.getChannelData(0), sr = buf.sampleRate;
   const r = trimRange(ch, sr);
-  const part = ch.subarray(r[0], r[1]);
-  const wav = new Blob([encodeWav(part, sr)], { type: "audio/wav" });
-  return { url: URL.createObjectURL(wav), dur: part.length / sr };
+  const len = r[1] - r[0];
+  const ab = oc.createBuffer(1, len, sr);
+  ab.copyToChannel(ch.slice(r[0], r[1]), 0);
+  return { buf: ab, dur: len / sr };
 }
 
 function render() {
@@ -468,7 +468,7 @@ function render() {
     const s = document.createElement("span");
     s.textContent = t + " ";
     s.id = "c" + i;
-    s.onclick = () => { if (chunks[i]) { waiting = false; playChunk(i, 0, true); } };
+    s.onclick = () => { if (chunks[i]) startAt(before(i)); };
     v.appendChild(s);
   });
 }
@@ -484,144 +484,129 @@ function mark(i) {
 
 function totalKnown() { return chunks.reduce((a, c) => a + c.dur, 0); }
 function before(i) { let s = 0; for (let k = 0; k < i; k++) s += chunks[k].dur; return s; }
-function pos() { return before(cur) + (audio.currentTime || 0); }
-
-let swTimer = null;
-const LEAD = 0.10;   // agla tukda itna pehle shuru: beech ka atak khatam
-
-// agla element pehle se muted chala ke decode/pipeline garam rakhte hain
-function prime(o) {
-  const t = o._pt = (o._pt || 0) + 1;
-  o.muted = true;
-  const fin = () => {
-    if (o._pt !== t) return;
-    o._pt = -1;
-    if (o !== audio) { o.pause(); if (o.currentTime > 0.001) { try { o.currentTime = 0; } catch (e) {} } }
-    o.muted = false;
-  };
-  const p = o.play();
-  if (p && p.then) p.then(fin, fin); else fin();
+function idxAt(g) {
+  let acc = 0;
+  for (let i = 0; i < chunks.length; i++) { if (g < acc + chunks[i].dur) return i; acc += chunks[i].dur; }
+  return Math.max(0, chunks.length - 1);
+}
+function pos() {
+  if (!playing) return pausedAt;
+  return Math.max(0, Math.min(anchorP + (ctx.currentTime - anchorT) * speed, totalKnown()));
 }
 
-function preload(i) {
-  if (i >= chunks.length || preIdx === i) return;
-  const o = other();
-  o.pause();
-  o.src = chunks[i].url;
-  o.load();
-  preIdx = i;
-  prime(o);
+// ---- bajane ka engine: sab tukde ek hi clock par, ek ke baad ek, bina gap ke ----
+function ensureCtx() {
+  if (!ctx) { ctx = new AC(); master = ctx.createGain(); master.connect(ctx.destination); }
+  if (ctx.state !== "running") ctx.resume().catch(() => {});
 }
 
-function advance() {
-  clearTimeout(swTimer);
-  if (cur + 1 >= chunks.length) return false;
-  if (preIdx !== cur + 1) { playChunk(cur + 1, 0, true); return true; }
-  const o = other();
-  o._pt = -1; o.muted = false;
-  o.defaultPlaybackRate = speed; o.playbackRate = speed;
-  if (o.currentTime > 0.001) { try { o.currentTime = 0; } catch (e) {} }
-  audio = o; cur++; preIdx = -1;
-  o.play().catch(() => {});
-  mark(cur);
-  preload(cur + 1);
-  return true;
+// chup-chaap loop hota ek audio: screen lock / background mein Chrome awaaz zinda rakhe
+const ka = new Audio();
+ka.loop = true;
+ka.src = URL.createObjectURL(new Blob([encodeWav(new Float32Array(2400), 24000)], { type: "audio/wav" }));
+ka.onpause = () => { if (playing) pauseNow(); };
+function kaOn() { ka.play().catch(() => {}); }
+function kaOff() { ka.pause(); }
+
+function stopSources() {
+  token++;                                   // purane onended ignore ho jaayenge
+  sources.forEach(s => { s.onended = null; try { s.stop(); } catch (e) {} try { s.disconnect(); } catch (e) {} });
+  sources = [];
 }
 
-// tukde ke khatam hone se LEAD pehle agla shuru (ended event ka intezaar nahi)
-function arm() {
-  clearTimeout(swTimer);
-  if (audio.paused || !chunks[cur] || preIdx !== cur + 1) return;
-  const rem = (chunks[cur].dur - audio.currentTime - LEAD) / (audio.playbackRate || 1);
-  swTimer = setTimeout(() => {
-    if (audio.paused || audio.ended) return;
-    if (chunks[cur].dur - audio.currentTime > 0.4) { arm(); return; }
-    advance();
-  }, Math.max(0, rem * 1000));
-}
-
-function playChunk(i, t, play) {
-  clearTimeout(swTimer);
-  cur = i;
-  other()._pt = -1; other().muted = false;
-  other().pause();
-  audio.src = chunks[i].url;
-  audio.defaultPlaybackRate = speed;
-  audio.playbackRate = speed;
-  if (t > 0) {
-    audio.onloadedmetadata = () => { audio.onloadedmetadata = null; audio.currentTime = t; };
-  } else {
-    audio.onloadedmetadata = null;   // start par currentTime chhedna = glitch, isliye nahi
+function scheduleFrom(i, off) {
+  while (i < chunks.length) {
+    const c = chunks[i], my = token, idx = i;
+    const s = ctx.createBufferSource();
+    s.buffer = c.buf;
+    s.playbackRate.value = speed;
+    s.connect(master);
+    s.start(schedEnd, off);
+    schedEnd += (c.dur - off) / speed;
+    s.onended = () => { if (my === token) onSrcEnded(idx); };
+    sources.push(s);
+    off = 0; i++;
   }
-  mark(i);
-  if (play) audio.play().catch(() => {});
-  if (preIdx !== i + 1) preIdx = -1;
-  preload(i + 1);
+  schedIdx = i;
+}
+
+function startAt(g) {
+  if (!chunks.length) return;
+  ensureCtx(); kaOn();
+  stopSources();
+  g = Math.min(Math.max(0, g), Math.max(0, totalKnown() - 0.01));
+  const i = idxAt(g);
+  const t0 = ctx.currentTime + 0.06;
+  anchorT = t0; anchorP = g; schedEnd = t0;
+  playing = true; waiting = false;
+  scheduleFrom(i, g - before(i));
+  $("pp").innerHTML = ICON.pause;
+  tick();
+}
+
+function pauseNow() {
+  if (playing) pausedAt = pos();
+  playing = false; waiting = false;
+  stopSources(); kaOff();
+  $("pp").innerHTML = ICON.play;
+  tick();
+}
+
+function onSrcEnded(i) {
+  if (i !== chunks.length - 1 || schedIdx !== chunks.length) return;   // sirf aakhri bajaya hua tukda
+  pausedAt = totalKnown();
+  playing = false;
+  stopSources();
+  if (generating) { waiting = true; }       // agla tukda abhi ban raha hai
+  else { waiting = false; kaOff(); $("pp").innerHTML = ICON.play; }
+  tick();
+}
+
+function onNewChunk() {                      // generate() se naya tukda aaya
+  if (chunks.length === 1) { startAt(0); return; }
+  if (waiting) { startAt(pausedAt); return; }
+  if (!playing) return;
+  if (ctx.currentTime >= schedEnd - 0.02) { startAt(before(chunks.length - 1)); return; }
+  scheduleFrom(schedIdx, 0);
 }
 
 function seekTo(g) {
   const tot = totalKnown();
   g = Math.min(Math.max(0, g), Math.max(0, tot - 0.05));
-  const wasPlaying = !audio.paused || waiting;
-  waiting = false;
-  let acc = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    if (g < acc + chunks[i].dur || i === chunks.length - 1) {
-      if (i === cur && audio.src && audio.readyState >= 1) {
-        audio.currentTime = g - acc;               // reload nahi: koi atak nahi
-        if (wasPlaying && audio.paused) audio.play().catch(() => {});
-      } else {
-        playChunk(i, g - acc, wasPlaying);
-      }
-      return;
-    }
-    acc += chunks[i].dur;
-  }
+  if (playing || waiting) startAt(g);
+  else { pausedAt = g; tick(); }
 }
-
-function onEnded() {
-  if (this !== audio) return;
-  if (cur + 1 < chunks.length) {
-    advance();
-  } else if (generating) {
-    waiting = true;                      // agla tukda abhi ban raha hai
-  } else {
-    $("pp").innerHTML = ICON.play;
-  }
-}
-function onPlay() { if (this === audio) { $("pp").innerHTML = ICON.pause; arm(); } }
-function onPause() { if (this === audio && !this.ended && !waiting) { $("pp").innerHTML = ICON.play; clearTimeout(swTimer); } }
-els.forEach(el => {
-  el.preload = "auto";
-  el.onended = onEnded; el.onplay = onPlay; el.onpause = onPause;
-  el.ontimeupdate = function () { if (this === audio) { tick(); arm(); } };
-});
 
 function tick() {
-  const tot = totalKnown();
-  $("cur").textContent = fmt(pos());
+  const tot = totalKnown(), p = pos();
+  $("cur").textContent = fmt(p);
   $("tot").textContent = fmt(tot) + (generating ? "+" : "");
-  if (!scrubbing && tot) $("bar").value = Math.round(pos() / tot * 1000);
+  if (!scrubbing && tot) $("bar").value = Math.round(p / tot * 1000);
+  if (chunks.length) { const i = idxAt(p); if (i !== cur) { cur = i; mark(i); } }
 }
+setInterval(tick, 200);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && ctx && playing) ensureCtx(); });
 
 $("pp").onclick = () => {
   if (!chunks.length) return;
+  ensureCtx();
   if (waiting) { waiting = false; $("pp").innerHTML = ICON.play; return; }
-  if (!audio.src) { playChunk(0, 0, true); return; }
-  if (!audio.paused) { audio.pause(); return; }
-  if (audio.ended) {
-    if (cur + 1 < chunks.length) playChunk(cur + 1, 0, true);
-    else if (!generating) playChunk(0, 0, true);
-    else { waiting = true; $("pp").innerHTML = ICON.pause; }
-  } else audio.play();
+  if (playing) { pauseNow(); return; }
+  if (pausedAt >= totalKnown() - 0.05) {
+    if (generating) { waiting = true; $("pp").innerHTML = ICON.pause; }
+    else startAt(0);
+    return;
+  }
+  startAt(pausedAt);
 };
 $("b10").onclick = () => seekTo(pos() - 10);
 $("f10").onclick = () => seekTo(pos() + 10);
 $("spd").onclick = e => {
   const b = e.target.closest("button"); if (!b) return;
+  const p = pos();
   speed = parseFloat(b.dataset.s);
-  els.forEach(el => { el.defaultPlaybackRate = speed; el.playbackRate = speed; });
   document.querySelectorAll("#spd button").forEach(x => x.classList.toggle("on", x === b));
+  if (playing) startAt(p);
 };
 $("bar").oninput = () => { scrubbing = true; $("cur").textContent = fmt($("bar").value / 1000 * totalKnown()); };
 $("bar").onchange = () => { seekTo($("bar").value / 1000 * totalKnown()); scrubbing = false; };
@@ -641,14 +626,11 @@ async function generate(my, voice, pitch) {
   function drain() {                       // tukde hamesha sahi order mein jodte hain
     while (pushed < n && res[pushed]) {
       chunks.push(res[pushed]);
-      if (pushed === 0) playChunk(0, 0, true);
-      if (waiting) { waiting = false; playChunk(chunks.length - 1, 0, true); }
+      onNewChunk();
       pushed++;
     }
     progress(pushed / n);
     setStatus("Ban raha hai " + pushed + "/" + n + " (" + PARALLEL + " saath)");
-    preload(cur + 1);
-    arm();
     tick();
   }
 
@@ -660,8 +642,8 @@ async function generate(my, voice, pitch) {
       try {
         const blob = await synth(texts[i], voice, pitch);
         const p = await processChunk(blob);
-        if (my !== runId) { URL.revokeObjectURL(p.url); return; }
-        res[i] = { blob: blob, url: p.url, dur: p.dur };
+        if (my !== runId) return;
+        res[i] = { blob: blob, buf: p.buf, dur: p.dur };
         drain();
       } catch (e) { failed = e; }
     }
@@ -683,7 +665,7 @@ function stopGen() {
   setBusy(false);
   setStatus("Roka gaya · " + chunks.length + " tukde ban chuke the");
   if (chunks.length) $("dl").disabled = false;
-  if (waiting) { waiting = false; $("pp").innerHTML = ICON.play; }
+  if (waiting) { waiting = false; kaOff(); $("pp").innerHTML = ICON.play; }
   tick();
 }
 
@@ -691,13 +673,12 @@ async function startGen() {
   const text = $("txt").value.trim();
   if (!text) return setStatus("Pehle text daalo", true);
   const my = ++runId;
+  ensureCtx();
   setBusy(true);
   setStatus("Shuru ho raha hai...");
-  clearTimeout(swTimer);
-  els.forEach(el => { el._pt = -1; el.muted = false; el.pause(); el.removeAttribute("src"); el.load(); });
-  audio = els[0]; preIdx = -1;
-  chunks.forEach(c => URL.revokeObjectURL(c.url));
-  chunks = []; cur = 0; waiting = false;
+  stopSources(); kaOff();
+  playing = false; waiting = false; pausedAt = 0;
+  chunks = []; cur = -1;
   texts = split(text); render(); progress(0.04); tick();
   ["pp", "b10", "f10", "bar"].forEach(id => $(id).disabled = false);
   $("pp").innerHTML = ICON.play;
@@ -717,7 +698,7 @@ async function startGen() {
       generating = false;
       setBusy(false);                        // button wapas: dobara generate kar sakte ho
       tick();
-      if (waiting && audio.ended && cur + 1 >= chunks.length) { waiting = false; $("pp").innerHTML = ICON.play; }
+      if (waiting) { waiting = false; kaOff(); $("pp").innerHTML = ICON.play; }
     }
   }
 }
