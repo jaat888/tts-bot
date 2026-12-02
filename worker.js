@@ -378,7 +378,7 @@ $("pp").innerHTML = ICON.play;
 const OC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
 const oc = new OC(1, 1, 24000);   // sirf decode ke liye, speaker ko nahi chhuta
 const AC = window.AudioContext || window.webkitAudioContext;   // asli bajane wala: decode kiya hua PCM, <audio> element nahi
-let ctx = null, master = null;
+let ctx = null, bus = null;
 let chunks = [], texts = [], cur = -1, generating = false, waiting = false, runId = 0, scrubbing = false, speed = 1;
 let playing = false, pausedAt = 0, anchorT = 0, anchorP = 0, schedEnd = 0, schedIdx = 0, token = 0, sources = [];
 function setStatus(m, e) { $("status").textContent = m; $("status").className = e ? "err" : ""; }
@@ -452,9 +452,38 @@ function encodeWav(ch, sr) {
   return ab;
 }
 
+// Edge TTS har "।" ke baad ~1 sec ki chuppi daalta hai -> "ruk ruk ke" lagta hai.
+// Lambi chuppi (> PAUSE_MAX) ko chhota kar dete hain; chuppi asli zero ke kareeb hoti hai, isliye click nahi aata.
+const PAUSE_MAX = 0.38;   // sec: sentence ke beech zyada se zyada itna ruka jaayega (0.3 - 0.5 try kar sakte ho)
+function squeezeSilence(ch, sr) {
+  const win = Math.floor(0.01 * sr), th = 0.004, keep = Math.floor(PAUSE_MAX * sr);
+  const nw = Math.floor(ch.length / win);
+  const quiet = new Array(nw);
+  for (let w = 0; w < nw; w++) {
+    let m = 0;
+    for (let k = w * win, e = k + win; k < e; k++) { const a = ch[k] < 0 ? -ch[k] : ch[k]; if (a > m) m = a; }
+    quiet[w] = m < th;
+  }
+  const out = new Float32Array(ch.length);
+  let o = 0, w = 0;
+  while (w < nw) {
+    let j = w;
+    while (j < nw && quiet[j] === quiet[w]) j++;
+    const a = w * win, b = j * win;
+    if (quiet[w] && b - a > keep) {
+      const h = Math.floor(keep / 2);                         // chuppi ke shuru aur ant ka hissa rakho
+      out.set(ch.subarray(a, a + h), o); o += h;
+      out.set(ch.subarray(b - (keep - h), b), o); o += keep - h;
+    } else { out.set(ch.subarray(a, b), o); o += b - a; }
+    w = j;
+  }
+  out.set(ch.subarray(nw * win), o); o += ch.length - nw * win;
+  return out.subarray(0, o);
+}
+
 async function processChunk(blob) {
   const buf = await oc.decodeAudioData(await blob.arrayBuffer());
-  const ch = buf.getChannelData(0), sr = buf.sampleRate;
+  const ch = squeezeSilence(buf.getChannelData(0), buf.sampleRate), sr = buf.sampleRate;
   const r = trimRange(ch, sr);
   const len = r[1] - r[0];
   const ab = oc.createBuffer(1, len, sr);
@@ -495,23 +524,39 @@ function pos() {
 }
 
 // ---- bajane ka engine: sab tukde ek hi clock par, ek ke baad ek, bina gap ke ----
+function makeCtx() {
+  try { return new AC({ latencyHint: "playback", sampleRate: 24000 }); } catch (e) {}
+  try { return new AC({ latencyHint: "playback" }); } catch (e) {}
+  return new AC();
+}
 function ensureCtx() {
-  if (!ctx) { ctx = new AC(); master = ctx.createGain(); master.connect(ctx.destination); }
+  if (!ctx) ctx = makeCtx();
   if (ctx.state !== "running") ctx.resume().catch(() => {});
 }
 
-// chup-chaap loop hota ek audio: screen lock / background mein Chrome awaaz zinda rakhe
-const ka = new Audio();
-ka.loop = true;
-ka.src = URL.createObjectURL(new Blob([encodeWav(new Float32Array(2400), 24000)], { type: "audio/wav" }));
-ka.onpause = () => { if (playing) pauseNow(); };
-function kaOn() { ka.play().catch(() => {}); }
-function kaOff() { ka.pause(); }
+function newBus(t0) {
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(0, t0);
+  g.gain.linearRampToValueAtTime(1, t0 + 0.02);   // 20ms fade-in
+  g.connect(ctx.destination);
+  return g;
+}
 
 function stopSources() {
   token++;                                   // purane onended ignore ho jaayenge
-  sources.forEach(s => { s.onended = null; try { s.stop(); } catch (e) {} try { s.disconnect(); } catch (e) {} });
-  sources = [];
+  const old = sources, g = bus;
+  sources = []; bus = null;
+  const kill = () => {
+    old.forEach(x => { x.onended = null; try { x.stop(); } catch (e) {} try { x.disconnect(); } catch (e) {} });
+    if (g) { try { g.disconnect(); } catch (e) {} }
+  };
+  if (g && old.length) {                     // achanak kaatne se "tak" aata hai: pehle 20ms mein awaaz dheemi
+    const t = ctx.currentTime;
+    g.gain.cancelScheduledValues(t);
+    g.gain.setValueAtTime(g.gain.value, t);
+    g.gain.linearRampToValueAtTime(0, t + 0.02);
+    setTimeout(kill, 80);
+  } else kill();
 }
 
 function scheduleFrom(i, off) {
@@ -520,7 +565,7 @@ function scheduleFrom(i, off) {
     const s = ctx.createBufferSource();
     s.buffer = c.buf;
     s.playbackRate.value = speed;
-    s.connect(master);
+    s.connect(bus);
     s.start(schedEnd, off);
     schedEnd += (c.dur - off) / speed;
     s.onended = () => { if (my === token) onSrcEnded(idx); };
@@ -532,11 +577,12 @@ function scheduleFrom(i, off) {
 
 function startAt(g) {
   if (!chunks.length) return;
-  ensureCtx(); kaOn();
+  ensureCtx();
   stopSources();
   g = Math.min(Math.max(0, g), Math.max(0, totalKnown() - 0.01));
   const i = idxAt(g);
   const t0 = ctx.currentTime + 0.06;
+  bus = newBus(t0);
   anchorT = t0; anchorP = g; schedEnd = t0;
   playing = true; waiting = false;
   scheduleFrom(i, g - before(i));
@@ -547,7 +593,7 @@ function startAt(g) {
 function pauseNow() {
   if (playing) pausedAt = pos();
   playing = false; waiting = false;
-  stopSources(); kaOff();
+  stopSources();
   $("pp").innerHTML = ICON.play;
   tick();
 }
@@ -558,7 +604,7 @@ function onSrcEnded(i) {
   playing = false;
   stopSources();
   if (generating) { waiting = true; }       // agla tukda abhi ban raha hai
-  else { waiting = false; kaOff(); $("pp").innerHTML = ICON.play; }
+  else { waiting = false; $("pp").innerHTML = ICON.play; }
   tick();
 }
 
@@ -665,7 +711,7 @@ function stopGen() {
   setBusy(false);
   setStatus("Roka gaya · " + chunks.length + " tukde ban chuke the");
   if (chunks.length) $("dl").disabled = false;
-  if (waiting) { waiting = false; kaOff(); $("pp").innerHTML = ICON.play; }
+  if (waiting) { waiting = false; $("pp").innerHTML = ICON.play; }
   tick();
 }
 
@@ -676,7 +722,7 @@ async function startGen() {
   ensureCtx();
   setBusy(true);
   setStatus("Shuru ho raha hai...");
-  stopSources(); kaOff();
+  stopSources();
   playing = false; waiting = false; pausedAt = 0;
   chunks = []; cur = -1;
   texts = split(text); render(); progress(0.04); tick();
@@ -698,7 +744,7 @@ async function startGen() {
       generating = false;
       setBusy(false);                        // button wapas: dobara generate kar sakte ho
       tick();
-      if (waiting) { waiting = false; kaOff(); $("pp").innerHTML = ICON.play; }
+      if (waiting) { waiting = false; $("pp").innerHTML = ICON.play; }
     }
   }
 }
