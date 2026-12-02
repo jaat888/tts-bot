@@ -278,6 +278,9 @@ select{background:#141417;color:var(--fg);border:1px solid var(--line);border-ra
 .primary{background:linear-gradient(135deg,var(--a1),var(--a2));color:#000}
 .ghost{background:#141417;color:var(--fg);border:1px solid var(--line)}
 .btn:disabled{opacity:.35;cursor:default}
+.btn.stop{background:#1b1b20;color:var(--fg);border:1px solid var(--line)}
+.spin{width:14px;height:14px;border:2px solid currentColor;border-top-color:transparent;border-radius:50%;animation:sp .7s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
 .grow{flex:1}
 .pitch{margin-top:12px;gap:12px;flex-wrap:nowrap}
 .pitch label{color:var(--mut);font-size:13px;min-width:38px}
@@ -372,7 +375,8 @@ const ICON = {
 };
 $("pp").innerHTML = ICON.play;
 
-const ac = new (window.AudioContext || window.webkitAudioContext)();
+const OC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+const oc = new OC(1, 1, 24000);   // sirf decode ke liye, speaker ko nahi chhuta
 const els = [new Audio(), new Audio()];   // double buffer: agla tukda pehle se ready rehta hai
 let audio = els[0], preIdx = -1;
 let chunks = [], texts = [], cur = 0, generating = false, waiting = false, runId = 0, scrubbing = false, speed = 1;
@@ -420,9 +424,42 @@ async function synth(text, voice, pitch) {
   catch (e) { return await synthReq(text, voice, pitch); }
 }
 
-async function duration(blob) {
-  const d = await ac.decodeAudioData(await blob.arrayBuffer());
-  return d.duration;
+// MP3 mein seek karne par awaaz phat-ti hai (bit reservoir). Isliye har tukde ko
+// PCM WAV bana ke bajate hain: seek bilkul saaf, duration exact, tukdon ke kinare ki chuppi trim.
+function trimRange(ch, sr) {
+  const th = 0.012;
+  let s = 0, e = ch.length;
+  while (s < e && Math.abs(ch[s]) < th) s++;
+  while (e > s && Math.abs(ch[e - 1]) < th) e--;
+  s = Math.max(0, s - Math.floor(0.03 * sr));
+  e = Math.min(ch.length, e + Math.floor(0.14 * sr));
+  if (e - s < sr * 0.1) { s = 0; e = ch.length; }
+  return [s, e];
+}
+
+function encodeWav(ch, sr) {
+  const n = ch.length;
+  const ab = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(ab);
+  const w = (o, str) => { for (let i = 0; i < str.length; i++) v.setUint8(o + i, str.charCodeAt(i)); };
+  w(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); w(8, "WAVE"); w(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, "data"); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) {
+    const x = Math.max(-1, Math.min(1, ch[i]));
+    v.setInt16(44 + i * 2, x < 0 ? x * 32768 : x * 32767, true);
+  }
+  return ab;
+}
+
+async function processChunk(blob) {
+  const buf = await oc.decodeAudioData(await blob.arrayBuffer());
+  const ch = buf.getChannelData(0), sr = buf.sampleRate;
+  const r = trimRange(ch, sr);
+  const part = ch.subarray(r[0], r[1]);
+  const wav = new Blob([encodeWav(part, sr)], { type: "audio/wav" });
+  return { url: URL.createObjectURL(wav), dur: part.length / sr };
 }
 
 function render() {
@@ -483,7 +520,12 @@ function seekTo(g) {
   let acc = 0;
   for (let i = 0; i < chunks.length; i++) {
     if (g < acc + chunks[i].dur || i === chunks.length - 1) {
-      playChunk(i, g - acc, wasPlaying);
+      if (i === cur && audio.src && audio.readyState >= 1) {
+        audio.currentTime = g - acc;               // reload nahi: koi atak nahi
+        if (wasPlaying && audio.paused) audio.play().catch(() => {});
+      } else {
+        playChunk(i, g - acc, wasPlaying);
+      }
       return;
     }
     acc += chunks[i].dur;
@@ -561,7 +603,7 @@ async function generate(my, voice, pitch) {
   function drain() {                       // tukde hamesha sahi order mein jodte hain
     while (pushed < n && res[pushed]) {
       chunks.push(res[pushed]);
-      if (pushed === 0) playChunk(0, 0, false);
+      if (pushed === 0) playChunk(0, 0, true);
       if (waiting) { waiting = false; playChunk(chunks.length - 1, 0, true); }
       pushed++;
     }
@@ -578,9 +620,9 @@ async function generate(my, voice, pitch) {
       if (i >= n) return;
       try {
         const blob = await synth(texts[i], voice, pitch);
-        const dur = await duration(blob);
-        if (my !== runId) return;
-        res[i] = { blob: blob, url: URL.createObjectURL(blob), dur: dur };
+        const p = await processChunk(blob);
+        if (my !== runId) { URL.revokeObjectURL(p.url); return; }
+        res[i] = { blob: blob, url: p.url, dur: p.dur };
         drain();
       } catch (e) { failed = e; }
     }
@@ -590,21 +632,40 @@ async function generate(my, voice, pitch) {
   if (failed) throw failed;
 }
 
-$("gen").onclick = async () => {
+function setBusy(b) {
+  const g = $("gen");
+  g.classList.toggle("stop", b);
+  g.innerHTML = b ? '<span class="spin"></span>Stop' : (chunks.length ? "Dobara Generate" : "Generate");
+}
+
+function stopGen() {
+  runId++;                                   // chal rahe kaam ruk jaayenge
+  generating = false;
+  setBusy(false);
+  setStatus("Roka gaya · " + chunks.length + " tukde ban chuke the");
+  if (chunks.length) $("dl").disabled = false;
+  if (waiting) { waiting = false; $("pp").innerHTML = ICON.play; }
+  tick();
+}
+
+async function startGen() {
   const text = $("txt").value.trim();
   if (!text) return setStatus("Pehle text daalo", true);
   const my = ++runId;
+  setBusy(true);
+  setStatus("Shuru ho raha hai...");
   els.forEach(el => { el.pause(); el.removeAttribute("src"); el.load(); });
   audio = els[0]; preIdx = -1;
   chunks.forEach(c => URL.revokeObjectURL(c.url));
   chunks = []; cur = 0; waiting = false;
-  texts = split(text); render(); progress(0);
+  texts = split(text); render(); progress(0.04); tick();
   ["pp", "b10", "f10", "bar"].forEach(id => $(id).disabled = false);
   $("pp").innerHTML = ICON.play;
+  $("bar").value = 0;
   $("dl").disabled = true;
   generating = true;
+  setStatus("Pehla tukda ban raha hai (" + texts.length + " tukde)...");
   try {
-    await ac.resume();
     await generate(my, $("voice").value, parseInt($("pitch").value, 10) || 0);
     if (my !== runId) return;
     setStatus("Ho gaya · " + texts.length + " tukde · " + fmt(totalKnown()));
@@ -613,11 +674,15 @@ $("gen").onclick = async () => {
     if (my === runId) setStatus("Error: " + e.message, true);
   } finally {
     if (my === runId) {
-      generating = false; tick();
+      generating = false;
+      setBusy(false);                        // button wapas: dobara generate kar sakte ho
+      tick();
       if (waiting && audio.ended && cur + 1 >= chunks.length) { waiting = false; $("pp").innerHTML = ICON.play; }
     }
   }
-};
+}
+
+$("gen").onclick = () => { generating ? stopGen() : startGen(); };
 </script>
 </body>
 </html>
