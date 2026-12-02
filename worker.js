@@ -403,7 +403,7 @@ function split(text) {
     .flatMap(s => splitLong(s, 200));
   const out = []; let buf = "";
   for (const p of parts) {
-    if ((buf + " " + p).length > 220 && buf) { out.push(buf); buf = p; }
+    if ((buf + " " + p).length > (out.length ? 220 : 90) && buf) { out.push(buf); buf = p; }
     else buf = buf ? buf + " " + p : p;
   }
   if (buf) out.push(buf);
@@ -431,8 +431,8 @@ function trimRange(ch, sr) {
   let s = 0, e = ch.length;
   while (s < e && Math.abs(ch[s]) < th) s++;
   while (e > s && Math.abs(ch[e - 1]) < th) e--;
-  s = Math.max(0, s - Math.floor(0.03 * sr));
-  e = Math.min(ch.length, e + Math.floor(0.14 * sr));
+  s = Math.max(0, s - Math.floor(0.04 * sr));
+  e = Math.min(ch.length, e + Math.floor(0.22 * sr));
   if (e - s < sr * 0.1) { s = 0; e = ch.length; }
   return [s, e];
 }
@@ -486,6 +486,23 @@ function totalKnown() { return chunks.reduce((a, c) => a + c.dur, 0); }
 function before(i) { let s = 0; for (let k = 0; k < i; k++) s += chunks[k].dur; return s; }
 function pos() { return before(cur) + (audio.currentTime || 0); }
 
+let swTimer = null;
+const LEAD = 0.10;   // agla tukda itna pehle shuru: beech ka atak khatam
+
+// agla element pehle se muted chala ke decode/pipeline garam rakhte hain
+function prime(o) {
+  const t = o._pt = (o._pt || 0) + 1;
+  o.muted = true;
+  const fin = () => {
+    if (o._pt !== t) return;
+    o._pt = -1;
+    if (o !== audio) { o.pause(); if (o.currentTime > 0.001) { try { o.currentTime = 0; } catch (e) {} } }
+    o.muted = false;
+  };
+  const p = o.play();
+  if (p && p.then) p.then(fin, fin); else fin();
+}
+
 function preload(i) {
   if (i >= chunks.length || preIdx === i) return;
   const o = other();
@@ -493,10 +510,40 @@ function preload(i) {
   o.src = chunks[i].url;
   o.load();
   preIdx = i;
+  prime(o);
+}
+
+function advance() {
+  clearTimeout(swTimer);
+  if (cur + 1 >= chunks.length) return false;
+  if (preIdx !== cur + 1) { playChunk(cur + 1, 0, true); return true; }
+  const o = other();
+  o._pt = -1; o.muted = false;
+  o.defaultPlaybackRate = speed; o.playbackRate = speed;
+  if (o.currentTime > 0.001) { try { o.currentTime = 0; } catch (e) {} }
+  audio = o; cur++; preIdx = -1;
+  o.play().catch(() => {});
+  mark(cur);
+  preload(cur + 1);
+  return true;
+}
+
+// tukde ke khatam hone se LEAD pehle agla shuru (ended event ka intezaar nahi)
+function arm() {
+  clearTimeout(swTimer);
+  if (audio.paused || !chunks[cur] || preIdx !== cur + 1) return;
+  const rem = (chunks[cur].dur - audio.currentTime - LEAD) / (audio.playbackRate || 1);
+  swTimer = setTimeout(() => {
+    if (audio.paused || audio.ended) return;
+    if (chunks[cur].dur - audio.currentTime > 0.4) { arm(); return; }
+    advance();
+  }, Math.max(0, rem * 1000));
 }
 
 function playChunk(i, t, play) {
+  clearTimeout(swTimer);
   cur = i;
+  other()._pt = -1; other().muted = false;
   other().pause();
   audio.src = chunks[i].url;
   audio.defaultPlaybackRate = speed;
@@ -535,28 +582,19 @@ function seekTo(g) {
 function onEnded() {
   if (this !== audio) return;
   if (cur + 1 < chunks.length) {
-    if (preIdx === cur + 1) {            // agla tukda ready hai: turant badlo
-      const o = other();
-      o.defaultPlaybackRate = speed; o.playbackRate = speed;
-      audio = o; cur++; preIdx = -1;
-      audio.play().catch(() => {});
-      mark(cur);
-      preload(cur + 1);
-    } else {
-      playChunk(cur + 1, 0, true);
-    }
+    advance();
   } else if (generating) {
     waiting = true;                      // agla tukda abhi ban raha hai
   } else {
     $("pp").innerHTML = ICON.play;
   }
 }
-function onPlay() { if (this === audio) $("pp").innerHTML = ICON.pause; }
-function onPause() { if (this === audio && !this.ended && !waiting) $("pp").innerHTML = ICON.play; }
+function onPlay() { if (this === audio) { $("pp").innerHTML = ICON.pause; arm(); } }
+function onPause() { if (this === audio && !this.ended && !waiting) { $("pp").innerHTML = ICON.play; clearTimeout(swTimer); } }
 els.forEach(el => {
   el.preload = "auto";
   el.onended = onEnded; el.onplay = onPlay; el.onpause = onPause;
-  el.ontimeupdate = function () { if (this === audio) tick(); };
+  el.ontimeupdate = function () { if (this === audio) { tick(); arm(); } };
 });
 
 function tick() {
@@ -610,6 +648,7 @@ async function generate(my, voice, pitch) {
     progress(pushed / n);
     setStatus("Ban raha hai " + pushed + "/" + n + " (" + PARALLEL + " saath)");
     preload(cur + 1);
+    arm();
     tick();
   }
 
@@ -654,7 +693,8 @@ async function startGen() {
   const my = ++runId;
   setBusy(true);
   setStatus("Shuru ho raha hai...");
-  els.forEach(el => { el.pause(); el.removeAttribute("src"); el.load(); });
+  clearTimeout(swTimer);
+  els.forEach(el => { el._pt = -1; el.muted = false; el.pause(); el.removeAttribute("src"); el.load(); });
   audio = els[0]; preIdx = -1;
   chunks.forEach(c => URL.revokeObjectURL(c.url));
   chunks = []; cur = 0; waiting = false;
